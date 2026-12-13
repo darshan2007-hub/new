@@ -29,9 +29,16 @@ Return ONLY valid JSON matching this schema:
 }
 RULES:
 - NEVER invent a shipment_id, email, or phone number that is not explicitly spoken in the transcript or default context.
-- If user says "shipment 1025" or "SH001" or "EXP-2026-0418", extract that exact identifier (e.g. "1025", "SH001", "EXP-2026-0418").
-- Set notify_customer=true and requires_human_approval=true whenever external customer communication (email/WhatsApp/notify customer) or status mutation is requested.
-- Set needs_clarification=true and provide a short clarification_question when the shipment identifier or requested action is unclear."""
+- If user says "shipment 1025" or "SH001" or "EXP-2026-0418", extract that exact identifier (e.g. "1025", "SH001", "EXP-2026-0418"). If the user omits a shipment ID in speech, use the default active shipment context.
+- Map role commands cleanly:
+  * "show pending documents" / "check missing documents" / "invoice" / "packing list" -> action="check_documents"
+  * "check shipment status" / "show pending booking requests" / "create shipment" / "update shipment coordination" / "update clearance status" -> action="check_status"
+  * "show assigned deliveries" / "update pickup status" / "mark shipment as dispatched" / "track shipment" -> action="track_shipment"
+  * "confirm a booking" / "notify customer" / "send email" / "whatsapp" -> action="notify_customer"
+  * "escalate delay" / "delayed" -> action="escalate_delay"
+- Set notify_customer=true whenever external customer communication (email/WhatsApp/notify customer) is requested.
+- Set requires_human_approval=true for sensitive mutations or external notifications (confirm booking, mark dispatched, update pickup, update clearance, notify customer, escalate delay).
+- Only set needs_clarification=true when BOTH the action is completely unrecognizable AND no shipment context exists."""
 
 
 def _deterministic_parse_voice(
@@ -51,7 +58,7 @@ def _deterministic_parse_voice(
         m_spoken = re.search(r"\bshipment\s+(?:id\s+|number\s+|#\s*)?([A-Za-z0-9-]{2,24})\b", text, re.IGNORECASE)
         if m_spoken:
             candidate = m_spoken.group(1).strip()
-            if candidate.lower() not in {"status", "is", "has", "for", "of", "and", "about"}:
+            if candidate.lower() not in {"status", "is", "has", "for", "of", "and", "about", "as", "to", "update", "delay", "coordination"}:
                 shp_id = candidate.upper() if re.search(r"[a-zA-Z]", candidate) else candidate
 
     if not shp_id and default_shipment_id:
@@ -62,12 +69,36 @@ def _deterministic_parse_voice(
 
     notify = any(
         kw in lowered
-        for kw in ("notify", "send email", "email customer", "whatsapp", "alert customer", "message customer", "inform customer")
+        for kw in (
+            "notify",
+            "send email",
+            "email customer",
+            "whatsapp",
+            "alert customer",
+            "message customer",
+            "inform customer",
+            "confirm a booking",
+            "confirm booking",
+        )
     )
-    is_docs = any(kw in lowered for kw in ("document", "invoice", "packing list", "bill of lading", "missing"))
+    is_docs = any(
+        kw in lowered
+        for kw in ("document", "documents", "invoice", "packing list", "bill of lading", "missing", "clearance")
+    )
     is_blockers = any(kw in lowered for kw in ("blocker", "problem", "issue", "error"))
     is_delay = "delay" in lowered or "late" in lowered
-    is_track = any(kw in lowered for kw in ("track", "where is", "delivery status", "delivery"))
+    is_track = any(
+        kw in lowered
+        for kw in ("track", "where is", "delivery", "deliveries", "pickup", "dispatched", "dispatch")
+    )
+    is_status_or_ops = any(
+        kw in lowered
+        for kw in ("check", "status", "shipment", "booking", "coordination", "create", "show")
+    )
+    is_sensitive_mutation = any(
+        kw in lowered
+        for kw in ("confirm", "dispatch", "dispatched", "update pickup", "update clearance", "mark ")
+    )
 
     if notify:
         action = "notify_customer"
@@ -79,7 +110,7 @@ def _deterministic_parse_voice(
         action = "check_blockers"
     elif is_track:
         action = "track_shipment"
-    elif any(kw in lowered for kw in ("check", "status", "shipment")):
+    elif is_status_or_ops:
         action = "check_status"
     else:
         action = "clarify"
@@ -105,7 +136,7 @@ def _deterministic_parse_voice(
         notify_customer=notify,
         needs_clarification=needs_clarification,
         clarification_question=clarification_question,
-        requires_human_approval=notify or is_delay,
+        requires_human_approval=notify or is_delay or is_sensitive_mutation,
         confidence=0.88 if not needs_clarification else 0.45,
     )
 
@@ -148,10 +179,14 @@ def parse_voice_command_with_gemini(
         raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
         parsed_json = json.loads(raw)
         if not parsed_json.get("shipment_id") and default_shipment_id:
-            # Never override when Gemini explicitly asks for clarification on missing shipment
             if not parsed_json.get("needs_clarification"):
                 parsed_json["shipment_id"] = default_shipment_id
-        return ParsedVoiceCommand(**parsed_json)
+        llm_parsed = ParsedVoiceCommand(**parsed_json)
+        if llm_parsed.needs_clarification or llm_parsed.action == "clarify":
+            det = _deterministic_parse_voice(transcript, default_shipment_id)
+            if not det.needs_clarification:
+                return det
+        return llm_parsed
     except Exception as exc:
         logger.warning("Gemini voice parsing fell back to deterministic parser (%s)", type(exc).__name__)
         return _deterministic_parse_voice(transcript, default_shipment_id)

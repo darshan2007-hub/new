@@ -734,6 +734,31 @@ export async function fetchDocumentPresignedUrlApi(
   return parseJson<{ document_id: string; url: string; expires_in_seconds: number; storage_backend: string }>(res);
 }
 
+export async function recordCustomsLeoApi(
+  actorId: string,
+  role: StakeholderRole,
+  shipmentId: string,
+  payload: {
+    leo_reference_number: string;
+    leo_date: string;
+    leo_proof_document_id: string;
+    shipping_bill_number?: string;
+    examination_required?: boolean;
+    examination_notes?: string;
+    notes?: string;
+  }
+): Promise<EcosystemCustomsClearanceRecord> {
+  const res = await fetch(
+    `/api/v1/ecosystem/shipments/${encodeURIComponent(shipmentId)}/customs/leo`,
+    {
+      method: 'POST',
+      headers: buildHeaders(actorId, role),
+      body: JSON.stringify(payload),
+    }
+  );
+  return parseJson<EcosystemCustomsClearanceRecord>(res);
+}
+
 export async function analyzeEcosystemDocumentApi(
   actorId: string,
   role: StakeholderRole,

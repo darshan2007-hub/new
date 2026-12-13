@@ -7,6 +7,7 @@ import { StatusBadge } from '../../components/common/StatusBadge';
 import { EmptyState } from '../../components/common/EmptyState';
 import { LogiMap } from '../../components/maps/LogiMap';
 import { buildCustomsPortMapData } from '../../data/mapLocations';
+import { recordCustomsLeoApi } from '../../services/ecosystemApi';
 import { ClearanceRecord, ClearanceStatus } from '../../types';
 
 const CLEARANCE_STATUSES: ClearanceStatus[] = [
@@ -20,7 +21,7 @@ const CLEARANCE_STATUSES: ClearanceStatus[] = [
 ];
 
 export const ClearanceManagementPage: React.FC = () => {
-  const { clearances, shipments, saveShipmentClearance } = useApp();
+  const { user, clearances, shipments, ecosystemOverview, refreshEcosystem, saveShipmentClearance, addToast } = useApp();
   const [selected, setSelected] = useState<ClearanceRecord | null>(clearances[0] ?? null);
   const [targetShipmentId, setTargetShipmentId] = useState(shipments[0]?.id ?? '');
   const [declarationRef, setDeclarationRef] = useState(selected?.declarationRef ?? '');
@@ -32,6 +33,11 @@ export const ClearanceManagementPage: React.FC = () => {
     selected?.status ?? 'Under Verification'
   );
   const [saving, setSaving] = useState(false);
+  const [leoRef, setLeoRef] = useState('');
+  const [leoDate, setLeoDate] = useState(new Date().toISOString().slice(0, 10));
+  const [leoProofDocId, setLeoProofDocId] = useState('');
+  const [examRequired, setExamRequired] = useState(false);
+  const [recordingLeo, setRecordingLeo] = useState(false);
 
   const activeRecord =
     clearances.find((c) => c.id === selected?.id) ?? clearances[0] ?? null;
@@ -264,6 +270,122 @@ export const ClearanceManagementPage: React.FC = () => {
                   {saving ? 'Saving to Backend...' : 'Save Customs Clearance Record'}
                 </button>
               </form>
+
+              {/* Record Let Export Order (LEO) Section */}
+              <div className="mt-6 border border-[#DDD8D0] bg-white p-5 space-y-4">
+                <div className="border-b border-[#DDD8D0] pb-2.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#77736D]">
+                    Manual LEO Entry
+                  </p>
+                  <h3 className="font-serif text-lg font-semibold text-[#1A1A1A]">
+                    Record Let Export Order (LEO)
+                  </h3>
+                  <p className="mt-1 text-[11px] text-[#77736D]">
+                    Customs status is entered manually in this prototype. Live ICEGATE integration is on the roadmap, subject to approved access.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                      LEO Reference Number *
+                    </label>
+                    <input
+                      type="text"
+                      value={leoRef}
+                      onChange={(e) => setLeoRef(e.target.value)}
+                      placeholder="e.g. LEO-2026-8842"
+                      className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                      LEO Granted Date *
+                    </label>
+                    <input
+                      type="date"
+                      value={leoDate}
+                      onChange={(e) => setLeoDate(e.target.value)}
+                      className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                    Proof Document (from Shipment Documents) *
+                  </label>
+                  <select
+                    value={leoProofDocId}
+                    onChange={(e) => setLeoProofDocId(e.target.value)}
+                    className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                  >
+                    <option value="">Select uploaded LEO / clearance proof document...</option>
+                    {(ecosystemOverview?.documents ?? []).map((d) => (
+                      <option key={d.document_id} value={d.document_id}>
+                        {d.file_name} ({d.shipment_id} · {d.document_type})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs text-[#4F4B45]">
+                  <input
+                    type="checkbox"
+                    checked={examRequired}
+                    onChange={(e) => setExamRequired(e.target.checked)}
+                  />
+                  Physical / Customs Examination was required
+                </label>
+
+                <button
+                  type="button"
+                  disabled={recordingLeo}
+                  onClick={async () => {
+                    const shpRef =
+                      shipments.find((s) => s.id === (activeRecord?.shipmentId || targetShipmentId))
+                        ?.reference ||
+                      activeRecord?.shipmentId ||
+                      targetShipmentId;
+                    if (!shpRef || !leoRef.trim() || !leoDate || !leoProofDocId) {
+                      addToast({
+                        title: 'Missing LEO fields',
+                        description: 'Provide LEO reference number, date, and proof document.',
+                        variant: 'error',
+                      });
+                      return;
+                    }
+                    setRecordingLeo(true);
+                    try {
+                      await recordCustomsLeoApi(user.id, user.role, shpRef, {
+                        leo_reference_number: leoRef.trim(),
+                        leo_date: leoDate,
+                        leo_proof_document_id: leoProofDocId,
+                        shipping_bill_number: declarationRef.trim(),
+                        examination_required: examRequired,
+                        notes: notes.trim(),
+                      });
+                      await refreshEcosystem();
+                      addToast({
+                        title: 'LEO Granted Recorded',
+                        description: `LEO ${leoRef.trim()} recorded. Freight Forwarder notified and loading unlocked.`,
+                        variant: 'success',
+                      });
+                    } catch (err) {
+                      addToast({
+                        title: 'Record LEO Failed',
+                        description: err instanceof Error ? err.message : 'Unable to record LEO.',
+                        variant: 'error',
+                      });
+                    } finally {
+                      setRecordingLeo(false);
+                    }
+                  }}
+                  className="w-full rounded-sm bg-[#1A1A1A] py-2.5 text-xs font-medium text-white hover:bg-[#333333] disabled:opacity-50"
+                >
+                  {recordingLeo ? 'Recording LEO...' : 'Record LEO'}
+                </button>
+              </div>
             </div>
 
             {/* Compact Port Location Map linked to selected clearance */}

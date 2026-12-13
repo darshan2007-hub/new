@@ -231,7 +231,7 @@ class AdminVerificationDecisionRequest(BaseModel):
 
 
 class ProviderAccount(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     provider_id: str
     user_id: str
@@ -284,6 +284,11 @@ class ProviderAccount(BaseModel):
     profile_complete: bool = True
     missing_profile_fields: List[str] = Field(default_factory=list)
     response_time_hours: Optional[float] = None
+    business_address: Optional[str] = None
+    road_transport: Optional[bool] = None
+    rail_transport: Optional[bool] = None
+    fleet_size: Optional[int] = None
+    container_handling_capability: Optional[bool] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -1214,9 +1219,29 @@ class EcosystemCustomsClearanceRecord(BaseModel):
     pending_requirement: str = ""
     clearance_date: str = ""
     notes: str = ""
+    shipping_bill_filed_at: Optional[str] = None
+    examination_required: bool = False
+    examination_notes: str = ""
+    leo_reference_number: Optional[str] = None
+    leo_date: Optional[str] = None
+    leo_proof_document_id: Optional[str] = None
     updated_by_user_id: str
     updated_by_name: str
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class RecordLeoRequest(BaseModel):
+    """Manual entry by an assigned Customs Broker to record a granted Let Export Order (LEO)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    leo_reference_number: str = Field(..., min_length=2, max_length=120)
+    leo_date: str = Field(..., min_length=4, max_length=40)
+    leo_proof_document_id: str = Field(..., min_length=2, max_length=120)
+    shipping_bill_number: str = Field(default="", max_length=120)
+    examination_required: bool = False
+    examination_notes: str = Field(default="", max_length=500)
+    notes: str = Field(default="", max_length=500)
 
 
 class EcosystemContainerAllocationRequest(BaseModel):

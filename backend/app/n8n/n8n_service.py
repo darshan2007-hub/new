@@ -23,6 +23,7 @@ from app.document_service import DocumentService
 from app.event_service import EventService
 from app.n8n.n8n_schemas import (
     ApprovalDecisionRequest,
+    AutomationErrorForwardRequest,
     DocumentAutomationResponse,
     DocumentAutomationTriggerRequest,
     N8nCallbackPayload,
@@ -32,6 +33,7 @@ from app.n8n.n8n_schemas import (
     N8nExecutionStatus,
     N8nWorkflowType,
     ParsedVoiceCommand,
+    ShipmentAutomationTriggerRequest,
     ShipmentNotificationTriggerRequest,
     VoiceCommandRequest,
     VoiceCommandResponse,
@@ -162,6 +164,7 @@ def dispatch_n8n_webhook_payload(
     )
     headers = {
         "Content-Type": "application/json",
+        "X-Webhook-Secret": cfg.webhook_secret,
         "X-N8N-Webhook-Secret": cfg.webhook_secret,
         "X-Webhook-Signature": signature,
         "X-Idempotency-Key": idempotency_key,
@@ -174,6 +177,18 @@ def dispatch_n8n_webhook_payload(
             with httpx.Client(timeout=cfg.timeout_seconds) as client:
                 resp = client.post(target_url, content=body_bytes, headers=headers)
 
+        if resp.status_code in (401, 403):
+            return (
+                False,
+                None,
+                f"n8n Cloud webhook authentication failed (HTTP {resp.status_code}). Verify X-Webhook-Secret.",
+            )
+        if resp.status_code >= 500:
+            return (
+                False,
+                None,
+                f"n8n Cloud server error (HTTP {resp.status_code}).",
+            )
         if resp.status_code >= 400:
             return (
                 False,
@@ -288,22 +303,52 @@ class N8nAutomationService:
 
     def _can_actor_view(self, actor_id: str, shipment_id: str) -> bool:
         plan = self.data_loader.get_plan(shipment_id)
-        if plan is None:
-            return False
-        if plan.exporter_id == actor_id:
-            return True
-        collabs = self.data_loader.list_collaborations(shipment_id=shipment_id)
-        return any(
-            c.status == CollaborationStatus.ACCEPTED
-            and c.partner_user_id is not None
-            and c.partner_user_id == actor_id
-            for c in collabs
+        if plan is not None:
+            if plan.exporter_id == actor_id:
+                return True
+            collabs = self.data_loader.list_collaborations(shipment_id=shipment_id)
+            if any(
+                c.status == CollaborationStatus.ACCEPTED
+                and c.partner_user_id is not None
+                and c.partner_user_id == actor_id
+                for c in collabs
+            ):
+                return True
+
+        from app.ecosystem.ecosystem_service import (
+            EcosystemAccessError,
+            EcosystemNotFoundError,
+            EcosystemService,
         )
+
+        eco = EcosystemService(data_loader=self.data_loader)
+        try:
+            eco_state = eco._load_state()
+            eco_shp = eco._find_shipment(eco_state, shipment_id)
+            eco._require_shipment_participant(eco_state, eco_shp, actor_id, None)
+            return True
+        except (EcosystemAccessError, EcosystemNotFoundError):
+            return False
 
     def _require_actor_shipment_access(self, actor_id: str, shipment_id: str) -> None:
         plan = self.data_loader.get_plan(shipment_id)
         if plan is None:
-            raise RecordNotFoundError(f"Shipment '{shipment_id}' not found.")
+            from app.ecosystem.ecosystem_service import (
+                EcosystemAccessError,
+                EcosystemNotFoundError,
+                EcosystemService,
+            )
+
+            eco = EcosystemService(data_loader=self.data_loader)
+            try:
+                eco_state = eco._load_state()
+                eco_shp = eco._find_shipment(eco_state, shipment_id)
+                eco._require_shipment_participant(eco_state, eco_shp, actor_id, None)
+                return
+            except EcosystemAccessError as exc:
+                raise PermissionError(str(exc)) from exc
+            except EcosystemNotFoundError as exc:
+                raise RecordNotFoundError(f"Shipment '{shipment_id}' not found.") from exc
         if not self._can_actor_view(actor_id, shipment_id):
             raise PermissionError(
                 f"Actor '{actor_id}' is not authorized to access shipment '{shipment_id}'."
@@ -459,9 +504,19 @@ class N8nAutomationService:
 
         # Avoid infinite error recursion if N8N_ERROR_WEBHOOK_URL itself fails
         if report.workflow_type != N8nWorkflowType.ERROR_NOTIFICATION:
+            err_payload = {
+                **report.model_dump(mode="json"),
+                "shipmentId": report.shipment_id or "",
+                "userId": actor_id,
+                "eventId": report.error_id,
+                "action": "error_notification",
+                "module": report.workflow_type.value,
+                "category": report.category.value,
+                "timestamp": report.occurred_at.isoformat(),
+            }
             ok, _, err = self._post_to_n8n(
                 workflow_type=N8nWorkflowType.ERROR_NOTIFICATION,
-                payload=report.model_dump(mode="json"),
+                payload=err_payload,
                 idempotency_key=f"err:{report.error_id}",
             )
             if not ok and err:
@@ -582,9 +637,27 @@ class N8nAutomationService:
                 message=parsed.clarification_question or err.detail,
             )
 
-        # Verify shipment exists & actor is authorized
+        # Verify shipment exists & actor is authorized (planning store OR ecosystem store)
         plan = self.data_loader.get_plan(parsed.shipment_id)
+        eco_shp = None
         if plan is None:
+            from app.ecosystem.ecosystem_service import (
+                EcosystemAccessError,
+                EcosystemNotFoundError,
+                EcosystemService,
+            )
+
+            eco = EcosystemService(data_loader=self.data_loader)
+            try:
+                eco_state = eco._load_state()
+                eco_shp = eco._find_shipment(eco_state, parsed.shipment_id)
+                eco._require_shipment_participant(eco_state, eco_shp, actor_id, actor_role)
+            except EcosystemAccessError as exc:
+                raise PermissionError(str(exc)) from exc
+            except EcosystemNotFoundError:
+                eco_shp = None
+
+        if plan is None and eco_shp is None:
             err = N8nErrorReport(
                 error_id=f"ERR-{uuid.uuid4().hex[:8].upper()}",
                 category=N8nErrorCategory.SHIPMENT_NOT_FOUND,
@@ -615,7 +688,7 @@ class N8nAutomationService:
                 message=err.detail,
             )
 
-        if not self._can_actor_view(actor_id, parsed.shipment_id):
+        if plan is not None and not self._can_actor_view(actor_id, parsed.shipment_id):
             raise PermissionError(
                 f"Actor '{actor_id}' is not authorized to access shipment '{parsed.shipment_id}'."
             )
@@ -654,22 +727,35 @@ class N8nAutomationService:
                 message=err.detail,
             )
 
-        coord = self.data_loader.get_coordination_state(parsed.shipment_id)
-        blockers = self.data_loader.list_blockers(shipment_id=parsed.shipment_id)
-        snapshot = {
-            "shipment_id": plan.shipment_id,
-            "planning_status": str(getattr(plan.planning_status, "value", plan.planning_status)),
-            "cargo_type": plan.shipment_analysis.cargo_type,
-            "recommended_mode": str(getattr(plan.shipment_analysis.recommended_mode, "value", plan.shipment_analysis.recommended_mode)),
-            "readiness_status": (
-                str(getattr(coord.coordination_phase, "value", coord.coordination_phase))
-                if coord
-                else None
-            ),
-            "active_blockers": len(blockers),
-            "origin_port": plan.origin_port_recommendations[0].port_name if plan.origin_port_recommendations else None,
-            "destination_port": plan.destination_port_recommendations[0].port_name if plan.destination_port_recommendations else None,
-        }
+        if plan is not None:
+            coord = self.data_loader.get_coordination_state(parsed.shipment_id)
+            blockers = self.data_loader.list_blockers(shipment_id=parsed.shipment_id)
+            snapshot = {
+                "shipment_id": plan.shipment_id,
+                "planning_status": str(getattr(plan.planning_status, "value", plan.planning_status)),
+                "cargo_type": plan.shipment_analysis.cargo_type,
+                "recommended_mode": str(getattr(plan.shipment_analysis.recommended_mode, "value", plan.shipment_analysis.recommended_mode)),
+                "readiness_status": (
+                    str(getattr(coord.coordination_phase, "value", coord.coordination_phase))
+                    if coord
+                    else None
+                ),
+                "active_blockers": len(blockers),
+                "origin_port": plan.origin_port_recommendations[0].port_name if plan.origin_port_recommendations else None,
+                "destination_port": plan.destination_port_recommendations[0].port_name if plan.destination_port_recommendations else None,
+            }
+        else:
+            assert eco_shp is not None
+            snapshot = {
+                "shipment_id": eco_shp.shipment_id,
+                "planning_status": str(getattr(eco_shp.current_milestone, "value", eco_shp.current_milestone)),
+                "cargo_type": eco_shp.cargo_type,
+                "recommended_mode": str(getattr(eco_shp.transport_mode, "value", eco_shp.transport_mode)),
+                "readiness_status": str(getattr(eco_shp.current_milestone, "value", eco_shp.current_milestone)),
+                "active_blockers": 0,
+                "origin_port": eco_shp.origin_port or eco_shp.origin,
+                "destination_port": eco_shp.destination_port or eco_shp.destination,
+            }
 
         # Human approval checkpoint for external customer notification / escalation
         if parsed.requires_human_approval and not request.confirmed:
@@ -1049,7 +1135,15 @@ class N8nAutomationService:
             self._trigger_error_workflow(actor_id=actor_id, report=err, record=rec)
             return self.get_execution(exec_id)
 
+        now_iso = datetime.now(timezone.utc).isoformat()
         outbound = {
+            "shipmentId": shipment_id,
+            "userId": actor_id,
+            "eventId": exec_id,
+            "action": "shipment_notification",
+            "module": "shipments",
+            "category": "shipment_update",
+            "timestamp": now_iso,
             "execution_id": exec_id,
             "shipment_id": shipment_id,
             "actor_id": actor_id,
@@ -1131,6 +1225,188 @@ class N8nAutomationService:
                 }
             )
         )
+
+    def trigger_shipment_automation(
+        self,
+        *,
+        actor_id: str,
+        actor_role: Optional[str],
+        request: ShipmentAutomationTriggerRequest,
+    ) -> N8nExecutionRecord:
+        """Validate required shipment automation fields, dispatch to n8n shipment-update webhook, and await response."""
+        exec_id = f"N8N-S-{uuid.uuid4().hex[:10].upper()}"
+        shipment_id = (request.shipmentId or "").strip()
+        user_id = (request.userId or actor_id or "").strip()
+        event_id = (request.eventId or f"EVT-{uuid.uuid4().hex[:10].upper()}").strip()
+        action = (request.action or "").strip()
+        module = (request.module or "").strip()
+        category = (request.category or "").strip()
+        timestamp = (request.timestamp or datetime.now(timezone.utc).isoformat()).strip()
+
+        missing_fields: List[str] = []
+        if not shipment_id:
+            missing_fields.append("shipmentId")
+        if not user_id:
+            missing_fields.append("userId")
+        if not action:
+            missing_fields.append("action")
+        if not module:
+            missing_fields.append("module")
+        if not category:
+            missing_fields.append("category")
+
+        if missing_fields:
+            err = N8nErrorReport(
+                error_id=f"ERR-{uuid.uuid4().hex[:8].upper()}",
+                category=N8nErrorCategory.MISSING_SHIPMENT_ID
+                if "shipmentId" in missing_fields
+                else N8nErrorCategory.INVALID_CUSTOMER_DETAILS,
+                shipment_id=shipment_id or None,
+                workflow_type=N8nWorkflowType.SHIPMENT_UPDATE,
+                summary=f"Shipment automation stopped: missing required field(s): {', '.join(missing_fields)}",
+                detail=f"Required fields missing for n8n shipment-update workflow: {', '.join(missing_fields)}.",
+                suggested_fix=f"Provide {', '.join(missing_fields)} and retry.",
+                failed_channel="validation",
+            )
+            rec = self._save_execution(
+                N8nExecutionRecord(
+                    execution_id=exec_id,
+                    workflow_type=N8nWorkflowType.SHIPMENT_UPDATE,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                    shipment_id=shipment_id or None,
+                    idempotency_key=event_id,
+                    status=N8nExecutionStatus.BLOCKED_VALIDATION,
+                    notification_channels_requested=list(request.channels),
+                )
+            )
+            self._trigger_error_workflow(actor_id=actor_id, report=err, record=rec)
+            return self.get_execution(exec_id)
+
+        # Verify shipment exists in either planning store or ecosystem store
+        shipment_exists = self.data_loader.get_plan(shipment_id) is not None
+        if not shipment_exists:
+            from app.ecosystem.ecosystem_service import EcosystemNotFoundError, EcosystemService
+
+            eco = EcosystemService(data_loader=self.data_loader)
+            try:
+                eco._find_shipment(eco._load_state(), shipment_id)
+                shipment_exists = True
+            except EcosystemNotFoundError:
+                shipment_exists = False
+
+        if not shipment_exists:
+            err = N8nErrorReport(
+                error_id=f"ERR-{uuid.uuid4().hex[:8].upper()}",
+                category=N8nErrorCategory.SHIPMENT_NOT_FOUND,
+                shipment_id=shipment_id,
+                workflow_type=N8nWorkflowType.SHIPMENT_UPDATE,
+                summary=f"Shipment automation stopped: shipment '{shipment_id}' not found",
+                detail=f"Shipment '{shipment_id}' does not exist in PostgreSQL/backend records.",
+                suggested_fix="Create or select a valid shipment before triggering automation.",
+                failed_channel="validation",
+            )
+            rec = self._save_execution(
+                N8nExecutionRecord(
+                    execution_id=exec_id,
+                    workflow_type=N8nWorkflowType.SHIPMENT_UPDATE,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                    shipment_id=shipment_id,
+                    idempotency_key=event_id,
+                    status=N8nExecutionStatus.BLOCKED_VALIDATION,
+                    notification_channels_requested=list(request.channels),
+                )
+            )
+            self._trigger_error_workflow(actor_id=actor_id, report=err, record=rec)
+            return self.get_execution(exec_id)
+
+        outbound = {
+            "shipmentId": shipment_id,
+            "userId": user_id,
+            "eventId": event_id,
+            "action": action,
+            "module": module,
+            "category": category,
+            "timestamp": timestamp,
+            "execution_id": exec_id,
+            "event_summary": request.event_summary or f"{action} on {shipment_id}",
+            "channels": list(request.channels),
+            "customer_name": request.customer_name,
+            "customer_email": request.customer_email,
+            "customer_phone": request.customer_phone,
+            "metadata": request.metadata,
+        }
+        rec = self._save_execution(
+            N8nExecutionRecord(
+                execution_id=exec_id,
+                workflow_type=N8nWorkflowType.SHIPMENT_UPDATE,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                shipment_id=shipment_id,
+                idempotency_key=event_id,
+                status=N8nExecutionStatus.QUEUED,
+                notification_channels_requested=list(request.channels),
+                payload_summary=outbound,
+            )
+        )
+
+        ok, n8n_resp, err_msg = self._post_to_n8n(
+            workflow_type=N8nWorkflowType.SHIPMENT_UPDATE,
+            payload=outbound,
+            idempotency_key=event_id,
+        )
+        if not ok:
+            err = N8nErrorReport(
+                error_id=f"ERR-{uuid.uuid4().hex[:8].upper()}",
+                category=N8nErrorCategory.N8N_WORKFLOW_FAILURE,
+                shipment_id=shipment_id,
+                workflow_type=N8nWorkflowType.SHIPMENT_UPDATE,
+                summary="n8n shipment automation failed",
+                detail=err_msg or "n8n shipment webhook call failed.",
+                suggested_fix="Check N8N_SHIPMENT_WEBHOOK_URL, X-Webhook-Secret, or n8n Cloud workflow status.",
+                failed_channel="n8n",
+            )
+            self._trigger_error_workflow(actor_id=actor_id, report=err, record=rec)
+            return self.get_execution(exec_id)
+
+        self._emit_in_app_notification(
+            shipment_id=shipment_id,
+            actor_id=actor_id,
+            category=UpdateCategory.SHIPMENT_STATUS,
+            severity=UpdateSeverity.INFO,
+            title=f"n8n Automation Completed ({shipment_id})",
+            message=outbound["event_summary"],
+            idempotency_key=exec_id,
+        )
+        return self._save_execution(
+            rec.model_copy(
+                update={
+                    "status": N8nExecutionStatus.COMPLETED,
+                    "n8n_response": n8n_resp,
+                    "notification_delivery_status": {"n8n": "sent"},
+                }
+            )
+        )
+
+    def report_frontend_error(
+        self,
+        *,
+        actor_id: str,
+        request: AutomationErrorForwardRequest,
+    ) -> N8nErrorReport:
+        """Forward a frontend/shipment validation error to the n8n error workflow for Gmail notification."""
+        err = N8nErrorReport(
+            error_id=f"ERR-{uuid.uuid4().hex[:8].upper()}",
+            category=N8nErrorCategory.INVALID_CUSTOMER_DETAILS,
+            shipment_id=(request.shipmentId or "").strip() or None,
+            workflow_type=N8nWorkflowType.SHIPMENT_UPDATE,
+            summary=request.summary,
+            detail=request.detail or request.summary,
+            suggested_fix=request.suggested_fix,
+            failed_channel="validation",
+        )
+        return self._trigger_error_workflow(actor_id=actor_id, report=err, record=None)
 
     # ------------------------------------------------------------------
     # Inbound n8n Callback + Error Recovery + Human Approval + Retry
@@ -1351,6 +1627,7 @@ def call_n8n(
         timeout_sec = max(1.0, min(float(effective_timeout_ms) / 1000.0, 120.0))
         headers = {
             "Content-Type": "application/json",
+            "X-Webhook-Secret": cfg.webhook_secret,
             "X-N8N-Webhook-Secret": cfg.webhook_secret,
         }
         with httpx.Client(timeout=timeout_sec) as client:

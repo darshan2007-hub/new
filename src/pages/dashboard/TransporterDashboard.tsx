@@ -5,6 +5,7 @@ import { useApp } from '../../context/AppContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { ActivityTimeline } from '../../components/timeline/ActivityTimeline';
+import { DashboardAutomationButtons } from '../../components/automation/DashboardAutomationButtons';
 import { TransportStage } from '../../types';
 import { formatShortDate } from '../../utils/formatters';
 
@@ -49,13 +50,22 @@ export const TransporterDashboard: React.FC = () => {
         title="Transport Operations"
         description="Manage assigned cargo movements, vehicle dispatches, port gate-in slots, and delivery updates."
         actions={
-          <Link
-            to="/assignments"
-            className="inline-flex items-center gap-2 rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white hover:bg-[#BD411F]"
-          >
-            <Truck className="h-3.5 w-3.5" />
-            View Assignments
-          </Link>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <DashboardAutomationButtons
+              module="transporter_dispatch"
+              category="transport_dispatch"
+              action="run_transporter_automation"
+              shipmentId={activeTrip?.shipmentRef}
+              missingFieldHint="shipmentId"
+            />
+            <Link
+              to="/assignments"
+              className="inline-flex items-center gap-2 rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white hover:bg-[#BD411F]"
+            >
+              <Truck className="h-3.5 w-3.5" />
+              View Assignments
+            </Link>
+          </div>
         }
       />
 

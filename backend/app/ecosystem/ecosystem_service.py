@@ -113,6 +113,7 @@ from app.ecosystem.ecosystem_schemas import (
     QuotationRecord,
     QuotationReviseRequest,
     QuotationStatus,
+    RecordLeoRequest,
     RegisteredUserRecord,
     ReminderRunResponse,
     ServiceAssignmentRequest,
@@ -2257,10 +2258,10 @@ class EcosystemService:
     ) -> Tuple[AuthUserPublic, Optional[ProviderAccount]]:
         clean_email = payload.email.strip().lower()
         canonical_role = _canonical_role(payload.role)
-        allowed_public_roles = {"exporter", "freight_forwarder", "transporter"}
+        allowed_public_roles = {"exporter", "freight_forwarder", "transporter", "customs_broker"}
         if canonical_role not in allowed_public_roles:
             raise EcosystemAccessError(
-                "Public self-registration is restricted to Exporter, Freight Forwarder, and Transporter accounts. "
+                "Public self-registration is restricted to Exporter, Freight Forwarder, Transporter, and Customs Broker accounts. "
                 "Secondary logistics roles require an authorized invitation or administrator onboarding."
             )
         with self._lock:
@@ -4918,6 +4919,138 @@ class EcosystemService:
         self._save_state(state)
         return doc
 
+    def record_leo(
+        self,
+        shipment_id: str,
+        payload: RecordLeoRequest,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> EcosystemCustomsClearanceRecord:
+        """Record a granted Let Export Order (LEO) for an assigned Customs Broker (idempotent)."""
+        with self._lock:
+            state = self._load_state()
+            shipment = self._find_shipment(state, shipment_id)
+            effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+            if effective_role != "customs_broker":
+                raise EcosystemAccessError(
+                    "Only an assigned Customs Broker can record a Let Export Order (LEO)."
+                )
+
+            ref = payload.leo_reference_number.strip()
+            leo_date = payload.leo_date.strip()
+            proof_doc_id = payload.leo_proof_document_id.strip()
+            if not ref or not leo_date or not proof_doc_id:
+                raise EcosystemValidationError(
+                    "Recording LEO requires leo_reference_number, leo_date, and leo_proof_document_id."
+                )
+
+            existing = next(
+                (
+                    c
+                    for c in state.customs_clearances
+                    if c.shipment_id == shipment_id and c.leo_reference_number == ref
+                ),
+                None,
+            )
+            if existing is not None:
+                return existing
+
+            actor_name = self._resolve_actor_name(state, actor_user_id, "Customs Broker")
+            now = datetime.now(timezone.utc)
+            rec = next((c for c in state.customs_clearances if c.shipment_id == shipment_id), None)
+            if rec is None:
+                rec = EcosystemCustomsClearanceRecord(
+                    clearance_id=f"CLR-{uuid.uuid4().hex[:8].upper()}",
+                    shipment_id=shipment_id,
+                    exporter_name=shipment.exporter_name,
+                    cargo=shipment.cargo_name,
+                    hs_code=shipment.hs_code or "",
+                    commercial_value="",
+                    destination=shipment.destination_port or shipment.destination,
+                    declaration_ref=payload.shipping_bill_number.strip() or ref,
+                    submission_date=leo_date,
+                    status="LEO granted",
+                    clearance_date=leo_date,
+                    notes=payload.notes.strip(),
+                    shipping_bill_filed_at=leo_date,
+                    examination_required=payload.examination_required,
+                    examination_notes=payload.examination_notes.strip(),
+                    leo_reference_number=ref,
+                    leo_date=leo_date,
+                    leo_proof_document_id=proof_doc_id,
+                    updated_by_user_id=actor_user_id,
+                    updated_by_name=actor_name,
+                    updated_at=now,
+                )
+                state.customs_clearances.insert(0, rec)
+            else:
+                rec.status = "LEO granted"
+                rec.clearance_date = leo_date
+                rec.leo_reference_number = ref
+                rec.leo_date = leo_date
+                rec.leo_proof_document_id = proof_doc_id
+                rec.examination_required = payload.examination_required
+                if payload.examination_notes.strip():
+                    rec.examination_notes = payload.examination_notes.strip()
+                if payload.notes.strip():
+                    rec.notes = payload.notes.strip()
+                rec.updated_by_user_id = actor_user_id
+                rec.updated_by_name = actor_name
+                rec.updated_at = now
+
+            if _mode_milestone_index(shipment.transport_mode, shipment.current_milestone) < _mode_milestone_index(
+                shipment.transport_mode, ShipmentMilestoneStage.CUSTOMS_CLEARED
+            ):
+                shipment.current_milestone = ShipmentMilestoneStage.CUSTOMS_CLEARED
+                shipment.milestone_history.append(
+                    MilestoneHistoryEntry(
+                        stage=ShipmentMilestoneStage.CUSTOMS_CLEARED,
+                        updated_by_user_id=actor_user_id,
+                        responsible_provider_name=actor_name,
+                        responsible_role="customs_broker",
+                        notes=f"LEO granted (Ref: {ref}, Proof: {proof_doc_id}, Date: {leo_date})",
+                    )
+                )
+
+            for t in state.shipment_tasks:
+                if t.shipment_id == shipment_id and t.assigned_role == "customs_broker" and "leo" in t.title.lower():
+                    t.status = "Completed"
+                    t.updated_at = now
+
+            ff_slot = shipment.assigned_providers.get(ProviderCategory.FREIGHT_FORWARDER.value)
+            if ff_slot is not None:
+                idem_key = f"leo:{shipment_id}:{ref}"
+                already_notified = any(
+                    n.recipient_user_id == ff_slot.provider_user_id
+                    and n.shipment_id == shipment_id
+                    and n.category == "leo_granted"
+                    and idem_key in n.message
+                    for n in state.notifications
+                )
+                if not already_notified:
+                    self._emit_notification(
+                        state,
+                        recipient_user_id=ff_slot.provider_user_id,
+                        recipient_role="freight_forwarder",
+                        shipment_id=shipment_id,
+                        category="leo_granted",
+                        title=f"LEO Granted ({shipment_id})",
+                        message=f"Customs Broker recorded LEO {ref} on {leo_date} [{idem_key}]. Loading & Bill of Lading tasks are now unlocked.",
+                    )
+
+            self._record_activity(
+                state,
+                shipment_id=shipment_id,
+                actor_user_id=actor_user_id,
+                actor_name=actor_name,
+                actor_role="customs_broker",
+                action="LEO_GRANTED",
+                description=f"Recorded Let Export Order (LEO) {ref} on {leo_date} (proof: {proof_doc_id}).",
+            )
+            self._save_state(state)
+            return rec
+
     def get_document_download(
         self,
         document_id: str,
@@ -5042,6 +5175,138 @@ class EcosystemService:
         self._save_state(state)
         return doc
 
+    def record_leo(
+        self,
+        shipment_id: str,
+        payload: RecordLeoRequest,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> EcosystemCustomsClearanceRecord:
+        """Record a granted Let Export Order (LEO) for an assigned Customs Broker (idempotent)."""
+        with self._lock:
+            state = self._load_state()
+            shipment = self._find_shipment(state, shipment_id)
+            effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+            if effective_role != "customs_broker":
+                raise EcosystemAccessError(
+                    "Only an assigned Customs Broker can record a Let Export Order (LEO)."
+                )
+
+            ref = payload.leo_reference_number.strip()
+            leo_date = payload.leo_date.strip()
+            proof_doc_id = payload.leo_proof_document_id.strip()
+            if not ref or not leo_date or not proof_doc_id:
+                raise EcosystemValidationError(
+                    "Recording LEO requires leo_reference_number, leo_date, and leo_proof_document_id."
+                )
+
+            existing = next(
+                (
+                    c
+                    for c in state.customs_clearances
+                    if c.shipment_id == shipment_id and c.leo_reference_number == ref
+                ),
+                None,
+            )
+            if existing is not None:
+                return existing
+
+            actor_name = self._resolve_actor_name(state, actor_user_id, "Customs Broker")
+            now = datetime.now(timezone.utc)
+            rec = next((c for c in state.customs_clearances if c.shipment_id == shipment_id), None)
+            if rec is None:
+                rec = EcosystemCustomsClearanceRecord(
+                    clearance_id=f"CLR-{uuid.uuid4().hex[:8].upper()}",
+                    shipment_id=shipment_id,
+                    exporter_name=shipment.exporter_name,
+                    cargo=shipment.cargo_name,
+                    hs_code=shipment.hs_code or "",
+                    commercial_value="",
+                    destination=shipment.destination_port or shipment.destination,
+                    declaration_ref=payload.shipping_bill_number.strip() or ref,
+                    submission_date=leo_date,
+                    status="LEO granted",
+                    clearance_date=leo_date,
+                    notes=payload.notes.strip(),
+                    shipping_bill_filed_at=leo_date,
+                    examination_required=payload.examination_required,
+                    examination_notes=payload.examination_notes.strip(),
+                    leo_reference_number=ref,
+                    leo_date=leo_date,
+                    leo_proof_document_id=proof_doc_id,
+                    updated_by_user_id=actor_user_id,
+                    updated_by_name=actor_name,
+                    updated_at=now,
+                )
+                state.customs_clearances.insert(0, rec)
+            else:
+                rec.status = "LEO granted"
+                rec.clearance_date = leo_date
+                rec.leo_reference_number = ref
+                rec.leo_date = leo_date
+                rec.leo_proof_document_id = proof_doc_id
+                rec.examination_required = payload.examination_required
+                if payload.examination_notes.strip():
+                    rec.examination_notes = payload.examination_notes.strip()
+                if payload.notes.strip():
+                    rec.notes = payload.notes.strip()
+                rec.updated_by_user_id = actor_user_id
+                rec.updated_by_name = actor_name
+                rec.updated_at = now
+
+            if _mode_milestone_index(shipment.transport_mode, shipment.current_milestone) < _mode_milestone_index(
+                shipment.transport_mode, ShipmentMilestoneStage.CUSTOMS_CLEARED
+            ):
+                shipment.current_milestone = ShipmentMilestoneStage.CUSTOMS_CLEARED
+                shipment.milestone_history.append(
+                    MilestoneHistoryEntry(
+                        stage=ShipmentMilestoneStage.CUSTOMS_CLEARED,
+                        updated_by_user_id=actor_user_id,
+                        responsible_provider_name=actor_name,
+                        responsible_role="customs_broker",
+                        notes=f"LEO granted (Ref: {ref}, Proof: {proof_doc_id}, Date: {leo_date})",
+                    )
+                )
+
+            for t in state.shipment_tasks:
+                if t.shipment_id == shipment_id and t.assigned_role == "customs_broker" and "leo" in t.title.lower():
+                    t.status = "Completed"
+                    t.updated_at = now
+
+            ff_slot = shipment.assigned_providers.get(ProviderCategory.FREIGHT_FORWARDER.value)
+            if ff_slot is not None:
+                idem_key = f"leo:{shipment_id}:{ref}"
+                already_notified = any(
+                    n.recipient_user_id == ff_slot.provider_user_id
+                    and n.shipment_id == shipment_id
+                    and n.category == "leo_granted"
+                    and idem_key in n.message
+                    for n in state.notifications
+                )
+                if not already_notified:
+                    self._emit_notification(
+                        state,
+                        recipient_user_id=ff_slot.provider_user_id,
+                        recipient_role="freight_forwarder",
+                        shipment_id=shipment_id,
+                        category="leo_granted",
+                        title=f"LEO Granted ({shipment_id})",
+                        message=f"Customs Broker recorded LEO {ref} on {leo_date} [{idem_key}]. Loading & Bill of Lading tasks are now unlocked.",
+                    )
+
+            self._record_activity(
+                state,
+                shipment_id=shipment_id,
+                actor_user_id=actor_user_id,
+                actor_name=actor_name,
+                actor_role="customs_broker",
+                action="LEO_GRANTED",
+                description=f"Recorded Let Export Order (LEO) {ref} on {leo_date} (proof: {proof_doc_id}).",
+            )
+            self._save_state(state)
+            return rec
+
     def update_document(
         self,
         document_id: str,
@@ -5094,6 +5359,138 @@ class EcosystemService:
         )
         self._save_state(state)
         return doc
+
+    def record_leo(
+        self,
+        shipment_id: str,
+        payload: RecordLeoRequest,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> EcosystemCustomsClearanceRecord:
+        """Record a granted Let Export Order (LEO) for an assigned Customs Broker (idempotent)."""
+        with self._lock:
+            state = self._load_state()
+            shipment = self._find_shipment(state, shipment_id)
+            effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+            if effective_role != "customs_broker":
+                raise EcosystemAccessError(
+                    "Only an assigned Customs Broker can record a Let Export Order (LEO)."
+                )
+
+            ref = payload.leo_reference_number.strip()
+            leo_date = payload.leo_date.strip()
+            proof_doc_id = payload.leo_proof_document_id.strip()
+            if not ref or not leo_date or not proof_doc_id:
+                raise EcosystemValidationError(
+                    "Recording LEO requires leo_reference_number, leo_date, and leo_proof_document_id."
+                )
+
+            existing = next(
+                (
+                    c
+                    for c in state.customs_clearances
+                    if c.shipment_id == shipment_id and c.leo_reference_number == ref
+                ),
+                None,
+            )
+            if existing is not None:
+                return existing
+
+            actor_name = self._resolve_actor_name(state, actor_user_id, "Customs Broker")
+            now = datetime.now(timezone.utc)
+            rec = next((c for c in state.customs_clearances if c.shipment_id == shipment_id), None)
+            if rec is None:
+                rec = EcosystemCustomsClearanceRecord(
+                    clearance_id=f"CLR-{uuid.uuid4().hex[:8].upper()}",
+                    shipment_id=shipment_id,
+                    exporter_name=shipment.exporter_name,
+                    cargo=shipment.cargo_name,
+                    hs_code=shipment.hs_code or "",
+                    commercial_value="",
+                    destination=shipment.destination_port or shipment.destination,
+                    declaration_ref=payload.shipping_bill_number.strip() or ref,
+                    submission_date=leo_date,
+                    status="LEO granted",
+                    clearance_date=leo_date,
+                    notes=payload.notes.strip(),
+                    shipping_bill_filed_at=leo_date,
+                    examination_required=payload.examination_required,
+                    examination_notes=payload.examination_notes.strip(),
+                    leo_reference_number=ref,
+                    leo_date=leo_date,
+                    leo_proof_document_id=proof_doc_id,
+                    updated_by_user_id=actor_user_id,
+                    updated_by_name=actor_name,
+                    updated_at=now,
+                )
+                state.customs_clearances.insert(0, rec)
+            else:
+                rec.status = "LEO granted"
+                rec.clearance_date = leo_date
+                rec.leo_reference_number = ref
+                rec.leo_date = leo_date
+                rec.leo_proof_document_id = proof_doc_id
+                rec.examination_required = payload.examination_required
+                if payload.examination_notes.strip():
+                    rec.examination_notes = payload.examination_notes.strip()
+                if payload.notes.strip():
+                    rec.notes = payload.notes.strip()
+                rec.updated_by_user_id = actor_user_id
+                rec.updated_by_name = actor_name
+                rec.updated_at = now
+
+            if _mode_milestone_index(shipment.transport_mode, shipment.current_milestone) < _mode_milestone_index(
+                shipment.transport_mode, ShipmentMilestoneStage.CUSTOMS_CLEARED
+            ):
+                shipment.current_milestone = ShipmentMilestoneStage.CUSTOMS_CLEARED
+                shipment.milestone_history.append(
+                    MilestoneHistoryEntry(
+                        stage=ShipmentMilestoneStage.CUSTOMS_CLEARED,
+                        updated_by_user_id=actor_user_id,
+                        responsible_provider_name=actor_name,
+                        responsible_role="customs_broker",
+                        notes=f"LEO granted (Ref: {ref}, Proof: {proof_doc_id}, Date: {leo_date})",
+                    )
+                )
+
+            for t in state.shipment_tasks:
+                if t.shipment_id == shipment_id and t.assigned_role == "customs_broker" and "leo" in t.title.lower():
+                    t.status = "Completed"
+                    t.updated_at = now
+
+            ff_slot = shipment.assigned_providers.get(ProviderCategory.FREIGHT_FORWARDER.value)
+            if ff_slot is not None:
+                idem_key = f"leo:{shipment_id}:{ref}"
+                already_notified = any(
+                    n.recipient_user_id == ff_slot.provider_user_id
+                    and n.shipment_id == shipment_id
+                    and n.category == "leo_granted"
+                    and idem_key in n.message
+                    for n in state.notifications
+                )
+                if not already_notified:
+                    self._emit_notification(
+                        state,
+                        recipient_user_id=ff_slot.provider_user_id,
+                        recipient_role="freight_forwarder",
+                        shipment_id=shipment_id,
+                        category="leo_granted",
+                        title=f"LEO Granted ({shipment_id})",
+                        message=f"Customs Broker recorded LEO {ref} on {leo_date} [{idem_key}]. Loading & Bill of Lading tasks are now unlocked.",
+                    )
+
+            self._record_activity(
+                state,
+                shipment_id=shipment_id,
+                actor_user_id=actor_user_id,
+                actor_name=actor_name,
+                actor_role="customs_broker",
+                action="LEO_GRANTED",
+                description=f"Recorded Let Export Order (LEO) {ref} on {leo_date} (proof: {proof_doc_id}).",
+            )
+            self._save_state(state)
+            return rec
 
     def delete_document(
         self,
@@ -5228,6 +5625,138 @@ class EcosystemService:
         )
         self._save_state(state)
         return doc
+
+    def record_leo(
+        self,
+        shipment_id: str,
+        payload: RecordLeoRequest,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> EcosystemCustomsClearanceRecord:
+        """Record a granted Let Export Order (LEO) for an assigned Customs Broker (idempotent)."""
+        with self._lock:
+            state = self._load_state()
+            shipment = self._find_shipment(state, shipment_id)
+            effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+            if effective_role != "customs_broker":
+                raise EcosystemAccessError(
+                    "Only an assigned Customs Broker can record a Let Export Order (LEO)."
+                )
+
+            ref = payload.leo_reference_number.strip()
+            leo_date = payload.leo_date.strip()
+            proof_doc_id = payload.leo_proof_document_id.strip()
+            if not ref or not leo_date or not proof_doc_id:
+                raise EcosystemValidationError(
+                    "Recording LEO requires leo_reference_number, leo_date, and leo_proof_document_id."
+                )
+
+            existing = next(
+                (
+                    c
+                    for c in state.customs_clearances
+                    if c.shipment_id == shipment_id and c.leo_reference_number == ref
+                ),
+                None,
+            )
+            if existing is not None:
+                return existing
+
+            actor_name = self._resolve_actor_name(state, actor_user_id, "Customs Broker")
+            now = datetime.now(timezone.utc)
+            rec = next((c for c in state.customs_clearances if c.shipment_id == shipment_id), None)
+            if rec is None:
+                rec = EcosystemCustomsClearanceRecord(
+                    clearance_id=f"CLR-{uuid.uuid4().hex[:8].upper()}",
+                    shipment_id=shipment_id,
+                    exporter_name=shipment.exporter_name,
+                    cargo=shipment.cargo_name,
+                    hs_code=shipment.hs_code or "",
+                    commercial_value="",
+                    destination=shipment.destination_port or shipment.destination,
+                    declaration_ref=payload.shipping_bill_number.strip() or ref,
+                    submission_date=leo_date,
+                    status="LEO granted",
+                    clearance_date=leo_date,
+                    notes=payload.notes.strip(),
+                    shipping_bill_filed_at=leo_date,
+                    examination_required=payload.examination_required,
+                    examination_notes=payload.examination_notes.strip(),
+                    leo_reference_number=ref,
+                    leo_date=leo_date,
+                    leo_proof_document_id=proof_doc_id,
+                    updated_by_user_id=actor_user_id,
+                    updated_by_name=actor_name,
+                    updated_at=now,
+                )
+                state.customs_clearances.insert(0, rec)
+            else:
+                rec.status = "LEO granted"
+                rec.clearance_date = leo_date
+                rec.leo_reference_number = ref
+                rec.leo_date = leo_date
+                rec.leo_proof_document_id = proof_doc_id
+                rec.examination_required = payload.examination_required
+                if payload.examination_notes.strip():
+                    rec.examination_notes = payload.examination_notes.strip()
+                if payload.notes.strip():
+                    rec.notes = payload.notes.strip()
+                rec.updated_by_user_id = actor_user_id
+                rec.updated_by_name = actor_name
+                rec.updated_at = now
+
+            if _mode_milestone_index(shipment.transport_mode, shipment.current_milestone) < _mode_milestone_index(
+                shipment.transport_mode, ShipmentMilestoneStage.CUSTOMS_CLEARED
+            ):
+                shipment.current_milestone = ShipmentMilestoneStage.CUSTOMS_CLEARED
+                shipment.milestone_history.append(
+                    MilestoneHistoryEntry(
+                        stage=ShipmentMilestoneStage.CUSTOMS_CLEARED,
+                        updated_by_user_id=actor_user_id,
+                        responsible_provider_name=actor_name,
+                        responsible_role="customs_broker",
+                        notes=f"LEO granted (Ref: {ref}, Proof: {proof_doc_id}, Date: {leo_date})",
+                    )
+                )
+
+            for t in state.shipment_tasks:
+                if t.shipment_id == shipment_id and t.assigned_role == "customs_broker" and "leo" in t.title.lower():
+                    t.status = "Completed"
+                    t.updated_at = now
+
+            ff_slot = shipment.assigned_providers.get(ProviderCategory.FREIGHT_FORWARDER.value)
+            if ff_slot is not None:
+                idem_key = f"leo:{shipment_id}:{ref}"
+                already_notified = any(
+                    n.recipient_user_id == ff_slot.provider_user_id
+                    and n.shipment_id == shipment_id
+                    and n.category == "leo_granted"
+                    and idem_key in n.message
+                    for n in state.notifications
+                )
+                if not already_notified:
+                    self._emit_notification(
+                        state,
+                        recipient_user_id=ff_slot.provider_user_id,
+                        recipient_role="freight_forwarder",
+                        shipment_id=shipment_id,
+                        category="leo_granted",
+                        title=f"LEO Granted ({shipment_id})",
+                        message=f"Customs Broker recorded LEO {ref} on {leo_date} [{idem_key}]. Loading & Bill of Lading tasks are now unlocked.",
+                    )
+
+            self._record_activity(
+                state,
+                shipment_id=shipment_id,
+                actor_user_id=actor_user_id,
+                actor_name=actor_name,
+                actor_role="customs_broker",
+                action="LEO_GRANTED",
+                description=f"Recorded Let Export Order (LEO) {ref} on {leo_date} (proof: {proof_doc_id}).",
+            )
+            self._save_state(state)
+            return rec
 
     # ------------------------------------------------------------------
     # Warehouse Operations
@@ -7239,6 +7768,138 @@ class EcosystemService:
         )
         self._save_state(state)
         return doc
+
+    def record_leo(
+        self,
+        shipment_id: str,
+        payload: RecordLeoRequest,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> EcosystemCustomsClearanceRecord:
+        """Record a granted Let Export Order (LEO) for an assigned Customs Broker (idempotent)."""
+        with self._lock:
+            state = self._load_state()
+            shipment = self._find_shipment(state, shipment_id)
+            effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+            if effective_role != "customs_broker":
+                raise EcosystemAccessError(
+                    "Only an assigned Customs Broker can record a Let Export Order (LEO)."
+                )
+
+            ref = payload.leo_reference_number.strip()
+            leo_date = payload.leo_date.strip()
+            proof_doc_id = payload.leo_proof_document_id.strip()
+            if not ref or not leo_date or not proof_doc_id:
+                raise EcosystemValidationError(
+                    "Recording LEO requires leo_reference_number, leo_date, and leo_proof_document_id."
+                )
+
+            existing = next(
+                (
+                    c
+                    for c in state.customs_clearances
+                    if c.shipment_id == shipment_id and c.leo_reference_number == ref
+                ),
+                None,
+            )
+            if existing is not None:
+                return existing
+
+            actor_name = self._resolve_actor_name(state, actor_user_id, "Customs Broker")
+            now = datetime.now(timezone.utc)
+            rec = next((c for c in state.customs_clearances if c.shipment_id == shipment_id), None)
+            if rec is None:
+                rec = EcosystemCustomsClearanceRecord(
+                    clearance_id=f"CLR-{uuid.uuid4().hex[:8].upper()}",
+                    shipment_id=shipment_id,
+                    exporter_name=shipment.exporter_name,
+                    cargo=shipment.cargo_name,
+                    hs_code=shipment.hs_code or "",
+                    commercial_value="",
+                    destination=shipment.destination_port or shipment.destination,
+                    declaration_ref=payload.shipping_bill_number.strip() or ref,
+                    submission_date=leo_date,
+                    status="LEO granted",
+                    clearance_date=leo_date,
+                    notes=payload.notes.strip(),
+                    shipping_bill_filed_at=leo_date,
+                    examination_required=payload.examination_required,
+                    examination_notes=payload.examination_notes.strip(),
+                    leo_reference_number=ref,
+                    leo_date=leo_date,
+                    leo_proof_document_id=proof_doc_id,
+                    updated_by_user_id=actor_user_id,
+                    updated_by_name=actor_name,
+                    updated_at=now,
+                )
+                state.customs_clearances.insert(0, rec)
+            else:
+                rec.status = "LEO granted"
+                rec.clearance_date = leo_date
+                rec.leo_reference_number = ref
+                rec.leo_date = leo_date
+                rec.leo_proof_document_id = proof_doc_id
+                rec.examination_required = payload.examination_required
+                if payload.examination_notes.strip():
+                    rec.examination_notes = payload.examination_notes.strip()
+                if payload.notes.strip():
+                    rec.notes = payload.notes.strip()
+                rec.updated_by_user_id = actor_user_id
+                rec.updated_by_name = actor_name
+                rec.updated_at = now
+
+            if _mode_milestone_index(shipment.transport_mode, shipment.current_milestone) < _mode_milestone_index(
+                shipment.transport_mode, ShipmentMilestoneStage.CUSTOMS_CLEARED
+            ):
+                shipment.current_milestone = ShipmentMilestoneStage.CUSTOMS_CLEARED
+                shipment.milestone_history.append(
+                    MilestoneHistoryEntry(
+                        stage=ShipmentMilestoneStage.CUSTOMS_CLEARED,
+                        updated_by_user_id=actor_user_id,
+                        responsible_provider_name=actor_name,
+                        responsible_role="customs_broker",
+                        notes=f"LEO granted (Ref: {ref}, Proof: {proof_doc_id}, Date: {leo_date})",
+                    )
+                )
+
+            for t in state.shipment_tasks:
+                if t.shipment_id == shipment_id and t.assigned_role == "customs_broker" and "leo" in t.title.lower():
+                    t.status = "Completed"
+                    t.updated_at = now
+
+            ff_slot = shipment.assigned_providers.get(ProviderCategory.FREIGHT_FORWARDER.value)
+            if ff_slot is not None:
+                idem_key = f"leo:{shipment_id}:{ref}"
+                already_notified = any(
+                    n.recipient_user_id == ff_slot.provider_user_id
+                    and n.shipment_id == shipment_id
+                    and n.category == "leo_granted"
+                    and idem_key in n.message
+                    for n in state.notifications
+                )
+                if not already_notified:
+                    self._emit_notification(
+                        state,
+                        recipient_user_id=ff_slot.provider_user_id,
+                        recipient_role="freight_forwarder",
+                        shipment_id=shipment_id,
+                        category="leo_granted",
+                        title=f"LEO Granted ({shipment_id})",
+                        message=f"Customs Broker recorded LEO {ref} on {leo_date} [{idem_key}]. Loading & Bill of Lading tasks are now unlocked.",
+                    )
+
+            self._record_activity(
+                state,
+                shipment_id=shipment_id,
+                actor_user_id=actor_user_id,
+                actor_name=actor_name,
+                actor_role="customs_broker",
+                action="LEO_GRANTED",
+                description=f"Recorded Let Export Order (LEO) {ref} on {leo_date} (proof: {proof_doc_id}).",
+            )
+            self._save_state(state)
+            return rec
 
     def run_task_reminders(self, *, now: Optional[datetime] = None) -> ReminderRunResponse:
         """On-demand due-soon and overdue task reminders with daily idempotency keys."""

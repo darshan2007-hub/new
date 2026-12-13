@@ -6,6 +6,7 @@ import { PageHeader } from '../../components/common/PageHeader';
 import { ShipmentTable } from '../../components/shipments/ShipmentTable';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { ActivityTimeline } from '../../components/timeline/ActivityTimeline';
+import { DashboardAutomationButtons } from '../../components/automation/DashboardAutomationButtons';
 import { FreightQuotation } from '../../types';
 import { formatShortDate, formatVolume, formatWeight } from '../../utils/formatters';
 
@@ -49,6 +50,13 @@ export const ForwarderDashboard: React.FC = () => {
         description="Coordinate carrier bookings, port drayage, cargo consolidation, and document readiness across assigned export shipments."
         actions={
           <>
+            <DashboardAutomationButtons
+              module="forwarder_coordination"
+              category="booking_coordination"
+              action="run_forwarder_automation"
+              shipmentId={shipments[0]?.reference || shipments[0]?.id}
+              missingFieldHint="shipmentId"
+            />
             <Link
               to="/service-requests"
               className="rounded-sm border border-[#DDD8D0] bg-white px-4 py-2 text-xs font-medium text-[#1A1A1A] hover:bg-[#F0EDE7]"

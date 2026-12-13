@@ -1,4 +1,5 @@
 import { StakeholderRole } from '../types';
+import { getSessionAuthToken } from './ecosystemApi';
 
 function toBackendRole(role: StakeholderRole): string {
   switch (role) {
@@ -94,13 +95,16 @@ export interface N8nExecutionRecord {
   requires_human_approval: boolean;
   attempt_count: number;
   max_attempts: number;
+  n8n_response?: Record<string, unknown> | null;
   error_report?: N8nErrorReport | null;
   updated_at: string;
 }
 
 function buildHeaders(actorId: string, role: StakeholderRole): Record<string, string> {
+  const token = getSessionAuthToken();
   return {
     'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
     'X-Dev-Actor': actorId,
     'X-Dev-Role': toBackendRole(role),
   };
@@ -187,4 +191,62 @@ export async function recoverOrApproveExecution(
     throw new Error(body.message || body.detail || `Recovery error (${res.status}).`);
   }
   return (await res.json()) as N8nExecutionRecord;
+}
+
+export async function triggerShipmentAutomation(
+  payload: {
+    shipmentId?: string;
+    userId?: string;
+    eventId?: string;
+    action?: string;
+    module?: string;
+    category?: string;
+    timestamp?: string;
+    event_summary?: string;
+    channels?: Array<'in_app' | 'gmail' | 'whatsapp'>;
+    customer_name?: string;
+    customer_email?: string;
+    metadata?: Record<string, unknown>;
+  },
+  actorId: string,
+  role: StakeholderRole
+): Promise<N8nExecutionRecord> {
+  const res = await fetch('/api/v1/automation/shipments/trigger', {
+    method: 'POST',
+    headers: buildHeaders(actorId, role),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { message?: string; detail?: string };
+    throw new Error(body.message || body.detail || `Shipment automation error (${res.status}).`);
+  }
+  return (await res.json()) as N8nExecutionRecord;
+}
+
+export async function reportAutomationError(
+  payload: {
+    shipmentId?: string;
+    userId?: string;
+    module?: string;
+    category?: string;
+    action?: string;
+    summary: string;
+    detail?: string;
+    suggested_fix?: string;
+    recipient_email?: string;
+  },
+  actorId: string,
+  role: StakeholderRole
+): Promise<N8nErrorReport | null> {
+  try {
+    const res = await fetch('/api/v1/automation/errors/report', {
+      method: 'POST',
+      headers: buildHeaders(actorId, role),
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as N8nErrorReport;
+  } catch {
+    return null;
+  }
 }

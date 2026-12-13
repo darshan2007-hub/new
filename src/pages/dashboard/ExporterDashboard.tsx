@@ -9,6 +9,7 @@ import { ActivityTimeline } from '../../components/timeline/ActivityTimeline';
 import { EmptyState } from '../../components/common/EmptyState';
 import { LogiMap } from '../../components/maps/LogiMap';
 import { buildShipmentJourneyMapData } from '../../data/mapLocations';
+import { DashboardAutomationButtons } from '../../components/automation/DashboardAutomationButtons';
 import { ROLE_LABELS, formatShortDate } from '../../utils/formatters';
 
 export const ExporterDashboard: React.FC = () => {
@@ -48,6 +49,13 @@ export const ExporterDashboard: React.FC = () => {
         description="Initiate export consignments, monitor document readiness, and coordinate handoffs with forwarders, customs brokers, and shipping lines."
         actions={
           <>
+            <DashboardAutomationButtons
+              module="exporter_operations"
+              category="shipment_update"
+              action="run_exporter_automation"
+              shipmentId={trackedShipment?.reference || trackedShipment?.id}
+              missingFieldHint="shipmentId"
+            />
             <Link
               to="/providers"
               className="rounded-sm border border-[#DDD8D0] bg-white px-4 py-2.5 text-xs font-medium text-[#1A1A1A] hover:bg-[#F0EDE7] transition-colors"

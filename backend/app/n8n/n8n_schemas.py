@@ -205,6 +205,46 @@ class ShipmentNotificationTriggerRequest(BaseModel):
     idempotency_key: Optional[str] = None
 
 
+class ShipmentAutomationTriggerRequest(BaseModel):
+    """Trigger n8n Cloud shipment-update workflow with required tracking & audit fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    shipmentId: Optional[str] = None
+    userId: Optional[str] = None
+    eventId: Optional[str] = None
+    action: Optional[str] = None
+    module: Optional[str] = None
+    category: Optional[str] = None
+    timestamp: Optional[str] = None
+    event_summary: Optional[str] = None
+    channels: List[Literal["in_app", "gmail", "whatsapp"]] = Field(
+        default_factory=lambda: ["in_app", "gmail"]
+    )
+    customer_name: Optional[str] = None
+    customer_email: Optional[str] = None
+    customer_phone: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AutomationErrorForwardRequest(BaseModel):
+    """Report a frontend/shipment validation error to backend for n8n Gmail notification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    shipmentId: Optional[str] = None
+    userId: Optional[str] = None
+    module: str = "shipments"
+    category: str = "validation_error"
+    action: str = "error_notification"
+    summary: str = Field(..., min_length=2, max_length=500)
+    detail: str = Field(default="", max_length=2000)
+    suggested_fix: str = Field(
+        default="Review required shipment fields and retry.", max_length=500
+    )
+    recipient_email: Optional[str] = None
+
+
 class N8nCallbackPayload(BaseModel):
     """Signed webhook payload sent back from n8n Cloud after AI extraction / notification delivery."""
 

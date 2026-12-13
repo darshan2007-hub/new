@@ -9,15 +9,18 @@ const ROLE_OPTIONS: StakeholderRole[] = [
   'exporter',
   'freight_forwarder',
   'transporter',
+  'customs',
 ];
 
-const PUBLIC_ROLE_DESCRIPTIONS: Record<'exporter' | 'freight_forwarder' | 'transporter', string> = {
+const PUBLIC_ROLE_DESCRIPTIONS: Record<'exporter' | 'freight_forwarder' | 'transporter' | 'customs', string> = {
   exporter:
     'Initiates export shipments, manages cargo information, uploads commercial documents and coordinates logistics.',
   freight_forwarder:
     'Coordinates shipment planning, freight quotations, customs, transportation and logistics partners.',
   transporter:
     'Manages cargo pickup, vehicle allocation, transportation and delivery confirmation.',
+  customs:
+    'Handles export customs clearance, Shipping Bill filing, document review, and recording Let Export Order (LEO).',
 };
 
 const ROLE_DASHBOARD: Record<StakeholderRole, string> = {

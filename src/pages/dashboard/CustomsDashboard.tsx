@@ -7,6 +7,7 @@ import { StatusBadge } from '../../components/common/StatusBadge';
 import { ActivityTimeline } from '../../components/timeline/ActivityTimeline';
 import { LogiMap } from '../../components/maps/LogiMap';
 import { buildCustomsPortMapData } from '../../data/mapLocations';
+import { DashboardAutomationButtons } from '../../components/automation/DashboardAutomationButtons';
 import { formatShortDate } from '../../utils/formatters';
 
 export const CustomsDashboard: React.FC = () => {
@@ -31,6 +32,13 @@ export const CustomsDashboard: React.FC = () => {
         description="Inspect commercial declarations, validate HS codes and origin certificates, and resolve compliance exceptions prior to vessel arrival."
         actions={
           <div className="flex flex-wrap items-center gap-2.5">
+            <DashboardAutomationButtons
+              module="customs_clearance"
+              category="customs_clearance"
+              action="run_customs_automation"
+              shipmentId={shipments[0]?.reference || shipments[0]?.id}
+              missingFieldHint="shipmentId"
+            />
             <Link
               to="/clearance"
               className="rounded-sm border border-[#DDD8D0] bg-white px-4 py-2 text-xs font-medium text-[#1A1A1A] hover:bg-[#F0EDE7]"
@@ -48,6 +56,9 @@ export const CustomsDashboard: React.FC = () => {
       />
 
       {/* Customs Summary Strip */}
+      <div className="rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-4 py-2.5 text-xs text-[#4F4B45]">
+        <strong>Manual Entry Notice:</strong> Customs status is entered manually in this prototype. Live ICEGATE integration is on the roadmap, subject to approved access.
+      </div>
       <div className="grid grid-cols-2 divide-y divide-[#DDD8D0] border border-[#DDD8D0] bg-white md:grid-cols-4 md:divide-x md:divide-y-0">
         <div className="p-5">
           <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#77736D]">

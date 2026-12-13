@@ -606,6 +606,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           createdAt: t.created_at.slice(0, 10),
         }));
         setTasks(mappedTasks);
+
+        const mappedAssignments: TransportAssignment[] = (overview.shipments ?? [])
+          .filter(
+            (s) =>
+              Boolean(s.assigned_providers?.transporter) ||
+              (overview.service_requests ?? []).some(
+                (r) =>
+                  r.shipment_id === s.shipment_id &&
+                  r.provider_user_id === user.id &&
+                  r.service_category === 'cargo_transportation' &&
+                  r.status !== 'rejected'
+              )
+          )
+          .map((s) => {
+            const veh = (overview.vehicles ?? []).find((v) => v.shipment_id === s.shipment_id);
+            const isAssigned = s.assigned_providers?.transporter?.provider_user_id === user.id;
+            const stageMap: Record<string, TransportStage> = {
+              pending_assignment: 'Assignment Received',
+              assigned: 'Assignment Accepted',
+              en_route_to_pickup: 'Vehicle Dispatched',
+              cargo_picked_up: 'Cargo Picked Up',
+              in_transit: 'In Transit',
+              arrived_at_port_or_airport: 'Reached Port',
+              delivered: 'Cargo Delivered',
+            };
+            const stage: TransportStage = veh
+              ? stageMap[veh.current_status] ?? 'Assignment Accepted'
+              : isAssigned
+                ? 'Assignment Accepted'
+                : 'Assignment Received';
+            return {
+              id: `ta-${s.shipment_id}`,
+              assignmentCode: `TRN-${s.shipment_id.slice(-4)}`,
+              shipmentId: s.shipment_id,
+              shipmentRef: s.shipment_id,
+              exporter: s.exporter_name,
+              cargoDescription: `${s.cargo_name} (${s.cargo_type})`,
+              weightKg: s.gross_weight_kg || 0,
+              packages: `${s.packages_count ?? 1} ${s.container_type || 'units'}`,
+              pickupLocation: veh?.pickup_location || s.origin,
+              deliveryLocation: veh?.delivery_destination || s.origin_port || s.destination,
+              pickupDate: veh?.expected_departure_time || s.cargo_ready_date || s.created_at.slice(0, 10),
+              deliveryDeadline: veh?.expected_arrival_time || s.required_service_date || s.created_at.slice(0, 10),
+              priority: 'Medium',
+              decision: isAssigned ? 'Accepted' : 'Pending',
+              stage,
+              vehicleNumber: veh?.vehicle_number || 'Pending Vehicle',
+              vehicleType: veh?.vehicle_type || 'Container Truck',
+              containerCapacity: veh?.vehicle_capacity || s.container_type || '20ft Dry Container',
+              driverName: veh?.driver_name || 'Pending Driver',
+              driverPhone: veh?.driver_contact || '—',
+              specialInstructions: s.special_handling || 'Standard haulage',
+              scheduleTime: veh?.expected_departure_time || s.cargo_ready_date || '09:00 AM',
+              updates: [],
+            };
+          });
+        setTransportAssignments(mappedAssignments);
       }
     } catch {
       // Backend optional fallback

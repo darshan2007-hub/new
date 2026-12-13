@@ -20,6 +20,10 @@ import {
   Users,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import {
+  N8nExecutionRecord,
+  triggerShipmentAutomation,
+} from '../../services/automationApi';
 import { DocumentGeneratorModal } from '../documents/DocumentGeneratorModal';
 import { SimplifiedDocumentCenter } from '../documents/SimplifiedDocumentCenter';
 import {
@@ -92,6 +96,8 @@ export const ShipmentEcosystemPanel: React.FC<Props> = ({ shipmentRef }) => {
   const [eligibility, setEligibility] = useState<MilestoneDocumentEligibility[]>([]);
   const [selectedStage, setSelectedStage] = useState<ShipmentMilestoneStage>('BOOKING_CONFIRMED');
   const [milestoneNotes, setMilestoneNotes] = useState('');
+  const [n8nBusy, setN8nBusy] = useState(false);
+  const [n8nResult, setN8nResult] = useState<N8nExecutionRecord | null>(null);
 
   const [recommendedForwarders, setRecommendedForwarders] = useState<ProviderMatchResult[]>([]);
   const [unmatchedForwarders, setUnmatchedForwarders] = useState<
@@ -440,6 +446,61 @@ export const ShipmentEcosystemPanel: React.FC<Props> = ({ shipmentRef }) => {
         </div>
 
         <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={n8nBusy}
+            onClick={async () => {
+              setN8nBusy(true);
+              try {
+                const res = await triggerShipmentAutomation(
+                  {
+                    shipmentId: ecoShipment.shipment_id,
+                    userId: user.id,
+                    action: 'shipment_update',
+                    module: 'shipments',
+                    category: 'shipment_update',
+                    event_summary: `Workspace update for ${ecoShipment.shipment_id} (${ecoShipment.current_milestone})`,
+                    channels: ['in_app', 'gmail'],
+                    customer_name: user.name,
+                    customer_email: user.email,
+                    metadata: {
+                      transport_mode: ecoShipment.transport_mode,
+                      origin: ecoShipment.origin_port || ecoShipment.origin,
+                      destination: ecoShipment.destination_port || ecoShipment.destination,
+                    },
+                  },
+                  user.id,
+                  user.role
+                );
+                setN8nResult(res);
+                if (res.status === 'completed' || res.status === 'dispatched') {
+                  addToast({
+                    title: 'n8n Shipment Automation Completed',
+                    description: `Execution ${res.execution_id} processed by n8n Cloud.`,
+                    variant: 'success',
+                  });
+                } else if (res.error_report) {
+                  addToast({
+                    title: `n8n Automation (${res.error_report.category})`,
+                    description: res.error_report.summary,
+                    variant: 'error',
+                  });
+                }
+              } catch (err) {
+                addToast({
+                  title: 'n8n Automation Request Failed',
+                  description: err instanceof Error ? err.message : 'Unable to reach backend automation API.',
+                  variant: 'error',
+                });
+              } finally {
+                setN8nBusy(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-sm border border-[#D94E28] bg-[#FDF0ED] px-3 py-1.5 text-xs font-medium text-[#A53518] hover:bg-[#F9DFD8] disabled:opacity-60"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {n8nBusy ? 'Triggering n8n...' : 'Trigger n8n Workflow'}
+          </button>
           {(
             [
               {
@@ -472,6 +533,53 @@ export const ShipmentEcosystemPanel: React.FC<Props> = ({ shipmentRef }) => {
           ))}
         </div>
       </div>
+
+      {/* n8n Automation Status / Categorized Error Banner */}
+      {n8nResult && (
+        <div
+          className={`rounded-sm border p-3.5 text-xs ${
+            n8nResult.status === 'completed' || n8nResult.status === 'dispatched'
+              ? 'border-[#B7DFC7] bg-[#F2FBF6] text-[#1F5D3D]'
+              : 'border-[#EBBAB0] bg-[#FDF0ED] text-[#B42318]'
+          }`}
+        >
+          {n8nResult.status === 'completed' || n8nResult.status === 'dispatched' ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>
+                <strong>n8n Shipment Automation Completed</strong> · Execution{' '}
+                <span className="font-mono">{n8nResult.execution_id}</span>
+                {n8nResult.n8n_response ? ` · Response: ${JSON.stringify(n8nResult.n8n_response)}` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => setN8nResult(null)}
+                className="underline text-[11px]"
+              >
+                Dismiss
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <strong>
+                  Automation Error [{n8nResult.error_report?.category ?? n8nResult.status}]
+                </strong>
+                <button
+                  type="button"
+                  onClick={() => setN8nResult(null)}
+                  className="underline text-[11px]"
+                >
+                  Dismiss
+                </button>
+              </div>
+              <p>{n8nResult.error_report?.summary ?? 'Shipment automation failed.'}</p>
+              {n8nResult.error_report?.suggested_fix && (
+                <p className="text-[11px]">Suggested fix: {n8nResult.error_report.suggested_fix}</p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Assigned Providers Strip */}
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5">

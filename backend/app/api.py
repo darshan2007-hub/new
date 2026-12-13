@@ -110,15 +110,18 @@ from app.chatbot import (
 )
 from app.n8n import (
     ApprovalDecisionRequest,
+    AutomationErrorForwardRequest,
     DocumentAutomationResponse,
     DocumentAutomationTriggerRequest,
     N8nAutomationService,
     N8nCallbackPayload,
     N8nConfig,
     N8nConfigurationError,
+    N8nErrorReport,
     N8nExecutionRecord,
     N8nWebhookAuthError,
     N8nWorkflowType,
+    ShipmentAutomationTriggerRequest,
     ShipmentNotificationTriggerRequest,
     VoiceCommandRequest,
     VoiceCommandResponse,
@@ -188,6 +191,7 @@ from app.ecosystem import (
     QuotationCreateRequest,
     QuotationRecord,
     QuotationReviseRequest,
+    RecordLeoRequest,
     ReminderRunResponse,
     ServiceAssignmentRequest,
     ServiceCategory,
@@ -990,6 +994,21 @@ def _authorize_shipment_access(
         for c in collabs
     ):
         return
+
+    from app.ecosystem.ecosystem_service import (
+        EcosystemAccessError,
+        EcosystemNotFoundError,
+        EcosystemService,
+    )
+
+    eco = EcosystemService(data_loader=data_loader)
+    try:
+        eco_state = eco._load_state()
+        eco_shp = eco._find_shipment(eco_state, shipment_id)
+        eco._require_shipment_participant(eco_state, eco_shp, actor_id, None)
+        return
+    except (EcosystemAccessError, EcosystemNotFoundError):
+        pass
 
     raise UnauthorizedShipmentAccessError(
         f"Actor '{actor_id}' is not authorized to access shipment '{shipment_id}'."
@@ -3443,6 +3462,39 @@ def create_app() -> FastAPI:
         )
 
     @application.post(
+        "/api/v1/automation/shipments/trigger",
+        response_model=N8nExecutionRecord,
+        tags=["Automation"],
+        summary="Validate required shipment fields and trigger n8n Cloud shipment-update workflow",
+    )
+    def trigger_shipment_automation_workflow(
+        payload: ShipmentAutomationTriggerRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        n8n_service: N8nAutomationService = Depends(get_n8n_service),
+    ) -> N8nExecutionRecord:
+        return n8n_service.trigger_shipment_automation(
+            actor_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+            request=payload,
+        )
+
+    @application.post(
+        "/api/v1/automation/errors/report",
+        response_model=N8nErrorReport,
+        tags=["Automation"],
+        summary="Forward shipment/frontend validation errors to n8n Cloud for Gmail notification",
+    )
+    def report_automation_error(
+        payload: AutomationErrorForwardRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        n8n_service: N8nAutomationService = Depends(get_n8n_service),
+    ) -> N8nErrorReport:
+        return n8n_service.report_frontend_error(
+            actor_id=actor_ctx.actor_id,
+            request=payload,
+        )
+
+    @application.post(
         "/api/v1/automation/executions/{execution_id}/recover",
         response_model=N8nExecutionRecord,
         tags=["Automation"],
@@ -4113,6 +4165,29 @@ def create_app() -> FastAPI:
             actor_user_id=actor_ctx.actor_id,
             actor_role=actor_ctx.role.value if actor_ctx.role else None,
             inline=inline,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/customs/leo",
+        response_model=EcosystemCustomsClearanceRecord,
+        tags=["Ecosystem"],
+        summary="Record a granted Let Export Order (LEO) for an assigned Customs Broker",
+        description=(
+            "Manual entry by an assigned Customs Broker to record a granted Let Export Order (LEO) "
+            "with reference number, date, and proof document ID. Idempotent on leo:{shipment_id}:{reference}."
+        ),
+    )
+    def record_customs_leo(
+        shipment_id: str,
+        payload: RecordLeoRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemCustomsClearanceRecord:
+        return ecosystem_service.record_leo(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
         )
 
     @application.post(

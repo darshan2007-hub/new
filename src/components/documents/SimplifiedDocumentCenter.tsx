@@ -207,6 +207,32 @@ export const SimplifiedDocumentCenter: React.FC<SimplifiedDocumentCenterProps> =
     });
   }, [documents, fixedShipmentId, shipmentFilter, activeCategory, statusFilter, search]);
 
+  const groupedByShipment = useMemo(() => {
+    const shipmentById = new Map<string, Shipment>();
+    for (const s of shipments) {
+      shipmentById.set(s.id, s);
+      if (s.reference) shipmentById.set(s.reference, s);
+    }
+    const groups = new Map<
+      string,
+      { shipmentId: string; shipmentName: string; shipmentNumber: string; docs: EcosystemDocumentRecord[] }
+    >();
+    for (const doc of filteredDocs) {
+      const s = shipmentById.get(doc.shipment_id);
+      const key = s?.id || doc.shipment_id || 'unassigned';
+      if (!groups.has(key)) {
+        groups.set(key, {
+          shipmentId: doc.shipment_id,
+          shipmentName: s?.name || 'Shipment',
+          shipmentNumber: s?.reference || doc.shipment_id || '—',
+          docs: [],
+        });
+      }
+      groups.get(key)!.docs.push(doc);
+    }
+    return Array.from(groups.values());
+  }, [filteredDocs, shipments]);
+
   const handleDownload = async (doc: EcosystemDocumentRecord) => {
     try {
       const presigned = await fetchDocumentPresignedUrlApi(user.id, user.role, doc.document_id, false);
@@ -388,7 +414,8 @@ export const SimplifiedDocumentCenter: React.FC<SimplifiedDocumentCenterProps> =
 
   return (
     <div className="space-y-6">
-      {/* Single Clean Upload Area */}
+      {/* Single Clean Upload Area (hidden for Customs Broker review-only role) */}
+      {user.role !== 'customs' && (
       <div className="border border-[#DDD8D0] bg-white p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -501,6 +528,7 @@ export const SimplifiedDocumentCenter: React.FC<SimplifiedDocumentCenterProps> =
           </div>
         )}
       </div>
+      )}
 
       {/* Six Simplified Category Tabs + Search/Filters */}
       <div className="space-y-3">
@@ -570,6 +598,148 @@ export const SimplifiedDocumentCenter: React.FC<SimplifiedDocumentCenterProps> =
               : 'Adjust your category, shipment, or search filter.'
           }
         />
+      ) : user.role === 'customs' && !fixedShipmentId ? (
+        <div className="space-y-6">
+          {groupedByShipment.map((group) => (
+            <div key={group.shipmentId} className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DDD8D0] pb-2">
+                <div>
+                  <h3 className="font-serif text-base font-semibold text-[#1A1A1A]">
+                    {group.shipmentName}
+                  </h3>
+                  <p className="text-xs font-mono text-[#77736D]">
+                    Shipment No: {group.shipmentNumber}
+                  </p>
+                </div>
+                <span className="rounded-sm bg-[#F0EDE7] px-2.5 py-1 text-xs font-medium text-[#57534E]">
+                  {group.docs.length} {group.docs.length === 1 ? 'document' : 'documents'}
+                </span>
+              </div>
+              <div className="space-y-3">
+                {group.docs.map((doc) => {
+                  const cat = doc.category || getSimplifiedCategory(doc.document_type);
+                  const label = DOCUMENT_TYPE_LABELS[doc.document_type] ?? doc.document_type;
+                  const canDelete =
+                    doc.uploaded_by_user_id === user.id || user.role === 'exporter' || user.role === 'admin';
+                  const mismatches = (doc.field_comparison ?? []).filter((c) => c.status === 'mismatch');
+
+                  return (
+                    <div
+                      key={doc.document_id}
+                      className="border border-[#DDD8D0] bg-white p-4 space-y-3"
+                    >
+                      <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <FileText className="h-4 w-4 text-[#D94E28]" />
+                            <span className="font-medium text-sm text-[#1A1A1A]">{doc.file_name}</span>
+                            <span className="rounded-sm bg-[#F0EDE7] px-1.5 py-0.5 text-[10px] font-medium">
+                              v{doc.version}
+                            </span>
+                            <span className="rounded-sm border border-[#DDD8D0] px-2 py-0.5 text-[10px] font-medium text-[#57534E]">
+                              {cat}
+                            </span>
+                            <span className="rounded-sm bg-[#EBF5FF] px-2 py-0.5 text-[10px] font-medium text-[#1D4ED8]">
+                              {label}
+                            </span>
+                            <span className="rounded-sm bg-[#F5F5F4] px-2 py-0.5 text-[10px] font-medium text-[#57534E]">
+                              {doc.status}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[#77736D]">
+                            Uploaded by {doc.uploaded_by_name} ({doc.uploaded_by_role.replace(/_/g, ' ')})
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handlePreview(doc)}
+                            className="inline-flex items-center gap-1 rounded-sm border border-[#DDD8D0] px-2.5 py-1 text-xs hover:bg-[#FAF8F5]"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            Preview
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDownload(doc)}
+                            className="inline-flex items-center gap-1 rounded-sm border border-[#DDD8D0] px-2.5 py-1 text-xs hover:bg-[#FAF8F5]"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            Download
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(doc)}
+                            className="inline-flex items-center gap-1 rounded-sm border border-[#DDD8D0] px-2.5 py-1 text-xs hover:bg-[#FAF8F5]"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                            Correct
+                          </button>
+                          {canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(doc)}
+                              className="inline-flex items-center gap-1 rounded-sm border border-[#EBBAB0] px-2.5 py-1 text-xs text-[#B42318] hover:bg-[#FDF0ED]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {doc.ai_processing_status && (
+                        <div className="border-t border-[#F0EDE7] pt-2.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            {mismatches.length > 0 ? (
+                              <span className="inline-flex items-center gap-1 text-[#B42318] font-medium">
+                                <AlertTriangle className="h-3.5 w-3.5" />
+                                {mismatches.length} mismatch(es) vs shipment record
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[#28734D]">
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                No shipment mismatches detected
+                              </span>
+                            )}
+                            <span className="text-[11px] text-[#77736D]">
+                              {doc.ai_disclaimer ||
+                                'AI extraction assists review only and does not constitute legal verification.'}
+                            </span>
+                          </div>
+
+                          {doc.field_comparison && doc.field_comparison.length > 0 && (
+                            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                              {doc.field_comparison.map((c) => (
+                                <div
+                                  key={c.field}
+                                  className={`rounded-sm border px-2.5 py-1.5 text-[11px] ${
+                                    c.status === 'mismatch'
+                                      ? 'border-[#EBBAB0] bg-[#FDF0ED] text-[#B42318]'
+                                      : c.status === 'match'
+                                        ? 'border-[#B8DEC9] bg-[#EEF7F2] text-[#28734D]'
+                                        : 'border-[#DDD8D0] bg-[#FAF8F5] text-[#57534E]'
+                                  }`}
+                                >
+                                  <span className="font-semibold uppercase">{c.field}:</span>{' '}
+                                  {c.extracted_value ? c.extracted_value : 'Missing in document'}
+                                  {c.status === 'mismatch' && c.shipment_value
+                                    ? ` (Shipment: ${c.shipment_value})`
+                                    : ''}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
       ) : (
         <div className="space-y-3">
           {filteredDocs.map((doc) => {

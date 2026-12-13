@@ -2,6 +2,7 @@
 
 from app.n8n.n8n_schemas import (
     ApprovalDecisionRequest,
+    AutomationErrorForwardRequest,
     DocumentAutomationResponse,
     DocumentAutomationTriggerRequest,
     N8nCallbackPayload,
@@ -11,6 +12,7 @@ from app.n8n.n8n_schemas import (
     N8nExecutionStatus,
     N8nWorkflowType,
     ParsedVoiceCommand,
+    ShipmentAutomationTriggerRequest,
     ShipmentNotificationTriggerRequest,
     VoiceCommandRequest,
     VoiceCommandResponse,
@@ -28,6 +30,7 @@ from app.n8n.voice_parser import parse_voice_command_with_gemini
 
 __all__ = [
     "ApprovalDecisionRequest",
+    "AutomationErrorForwardRequest",
     "DocumentAutomationResponse",
     "DocumentAutomationTriggerRequest",
     "N8nAutomationService",
@@ -42,6 +45,7 @@ __all__ = [
     "N8nWebhookDeliveryError",
     "N8nWorkflowType",
     "ParsedVoiceCommand",
+    "ShipmentAutomationTriggerRequest",
     "ShipmentNotificationTriggerRequest",
     "VoiceCommandRequest",
     "VoiceCommandResponse",
